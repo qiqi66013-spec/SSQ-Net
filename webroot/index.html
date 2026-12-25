@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>SSQ游戏加速</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="banner" class="banner" hidden></div>
+
+<header class="top">
+  <div class="brand">
+    <span class="logo">SSQ</span>
+    <div>
+      <h1>SSQ游戏加速</h1>
+      <p class="sub">声声柒 · 自动优选</p>
+    </div>
+  </div>
+  <div class="headRight">
+    <span class="chip" id="ver">—</span>
+    <button class="setBtn" id="btnSettings">设置</button>
+  </div>
+</header>
+
+<main>
+  <div class="card switchCard">
+    <div class="swText">
+      <div class="swTitle"><span class="dot" id="stDot"></span><span id="stTitle">—</span></div>
+      <p class="hint" id="stSub">—</p>
+    </div>
+    <button class="switch" id="sw" role="switch" aria-label="总开关" aria-checked="false"></button>
+  </div>
+
+  <div class="card switchCard slim">
+    <div class="swText">
+      <b>Wi-Fi 低延迟</b>
+      <p class="hint" id="llHint">—</p>
+    </div>
+    <button class="switch" id="swLL" role="switch" aria-label="Wi-Fi 低延迟" aria-checked="false"></button>
+  </div>
+
+  <div class="card">
+    <div class="row"><b>游戏延迟</b><button class="refreshBtn" id="btnRefresh">刷新</button></div>
+    <div class="compare">
+      <div class="col">
+        <div class="colTitle">启动前</div>
+        <div class="metric">
+          <span>游戏延迟</span>
+          <b id="bLat">—</b>
+          <i id="bLatJ"></i>
+        </div>
+      </div>
+      <div class="col on">
+        <div class="colTitle">启动后</div>
+        <div class="metric">
+          <span>游戏延迟</span>
+          <b id="aLat">—</b>
+          <i id="aLatJ"></i>
+        </div>
+      </div>
+    </div>
+    <p class="hint center" id="deltaHint">点击右上角“刷新”测试游戏延迟</p>
+  </div>
+
+  <div class="card">
+    <div class="kv"><span>拥塞控制</span></span><b id="vCc">—</b></div>
+    <div class="kv"><span>队列调度</span><b id="vQdisc">—</b></div>
+    <div class="kv"><span>当前网络</span><b id="vNet">—</b></div>
+    <div class="kv"><span>已生效</span><b id="vSum">—</b></div>
+    <p class="hint err" id="vErr" hidden></p>
+  </div>
+</main>
+
+<div class="mask" id="mask" hidden>
+  <div class="modal">
+    <div class="row">
+      <b class="modalTitle">设置</b>
+      <button class="xbtn" id="btnClose">关闭</button>
+    </div>
+
+    <div class="credit">
+      <b>开源参考项目</b>
+      <p class="hint">VinNet · 作者 Vinzz1234567890</p>
+      <p class="hint">github.com/Vinzz1234567890/VinNet</p>
+      <p class="hint">WebUI 桥接：KernelSU（me.weishu.kernelsu）</p>
+    </div>
+
+    <details class="fold" id="logFold">
+      <summary>运行日志</summary>
+      <pre class="logbox" id="logBox">—</pre>
+    </details>
+
+    <div class="info">
+      <div class="kv"><span>版本</span><b id="sVer">—</b></div>
+      <div class="kv"><span>作者</span><b>声声柒</b></div>
+      <div class="kv"><span>设备</span><b id="sDev">—</b></div>
+      <div class="kv"><span>内核</span><b id="sKernel">—</b></div>
+      <div class="kv"><span>管理器</span><b id="sMgr">—</b></div>
+    </div>
+
+    <button class="btn" id="btnReset">恢复默认</button>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>
