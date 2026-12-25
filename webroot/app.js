@@ -210,6 +210,15 @@
     });
   }
 
+  function openExternal(url) {
+    var cmd = "am start -a android.intent.action.VIEW -d '" + url + "' >/dev/null 2>&1";
+    kexec(cmd).then(function (r) {
+      if (r.errno !== 0) {
+        try { window.open(url, '_blank'); } catch (e) { try { location.href = url; } catch (x) {} }
+      }
+    });
+  }
+
   function loadLogs() {
     kexec(BIN + ' logs 25').then(function (r) {
       if (r.errno === 0 && r.stdout && r.stdout.trim()) {
@@ -253,6 +262,14 @@
     });
     $('logFold').addEventListener('toggle', function () {
       if (this.open) loadLogs();
+    });
+
+    $('btnChannel').addEventListener('click', function () {
+      openExternal('https://t.me/SSQDL');
+    });
+
+    $('btnUpdate').addEventListener('click', function () {
+      openExternal('https://qiqi66013-spec.github.io/ClickFloat/');
     });
 
     $('btnReset').addEventListener('click', function () {
