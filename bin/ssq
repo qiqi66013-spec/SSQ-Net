@@ -1,0 +1,3 @@
+#!/system/bin/sh
+# 热修脚本辅助命令：等价于直接调用 ssq-net
+exec "${0%/*}/ssq-net" "$@"
