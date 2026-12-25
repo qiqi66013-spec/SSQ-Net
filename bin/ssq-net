@@ -1,0 +1,1411 @@
+#!/system/bin/sh
+# =============================================================
+#  SSQ网络优化 · 核心引擎 v1.0.1（低开销热路径版）
+#  作者: 声声柒
+#  思路参考: VinNet (https://github.com/Vinzz1234567890/VinNet)
+#  纯 shell · 无本地二进制 · 通用自适应 · 写后校验 · 可回滚 · 热修
+# =============================================================
+
+PATH=/system/bin:/system/xbin:/vendor/bin:/odm/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH
+export PATH
+
+# 精简系统缺少 awk / base64 时回退到 KernelSU / Magisk 自带 busybox
+if ! command -v awk >/dev/null 2>&1; then
+  if [ -x /data/adb/ksu/bin/busybox ]; then
+    awk() { /data/adb/ksu/bin/busybox awk "$@"; }
+  elif [ -x /data/adb/magisk/busybox ]; then
+    awk() { /data/adb/magisk/busybox awk "$@"; }
+  fi
+fi
+if ! command -v base64 >/dev/null 2>&1; then
+  if [ -x /data/adb/ksu/bin/busybox ]; then
+    base64() { /data/adb/ksu/bin/busybox base64 "$@"; }
+  elif [ -x /data/adb/magisk/busybox ]; then
+    base64() { /data/adb/magisk/busybox base64 "$@"; }
+  fi
+fi
+
+SELF="$0"
+case "$SELF" in /*) ;; *) SELF="$PWD/$SELF" ;; esac
+MODDIR=${SELF%/*}
+MODDIR=${MODDIR%/bin}
+[ -d "$MODDIR/bin" ] || MODDIR=/data/adb/modules/ssq_net
+
+DATA=/data/adb/ssq_net
+CFG="$DATA/config.conf"
+BAK="$DATA/backup.conf"
+LAST="$DATA/last_apply.tsv"
+LOG="$DATA/ssq-net.log"
+HOTDIR="$DATA/hotfix"
+QSTATE="$DATA/qdisc.state"
+PIDFILE="$DATA/daemon.pid"
+LOCKDIR="$DATA/.lock"
+STAMP="$DATA/last_apply_at"
+APPLIED_SIG="$DATA/applied.sig"
+DEVCACHE="$DATA/device.cache"
+SPEEDSTATE="$DATA/speed.state"
+LATSTATE="$DATA/latency.state"
+GAMESTATE="$DATA/game.state"
+SETSTATE="$DATA/settings.state"
+WSTATE="$DATA/wifi_ll.state"
+
+VERSION=v1.0.1
+if [ -r "$MODDIR/module.prop" ]; then
+  while IFS='=' read -r vk vv; do
+    [ "$vk" = "version" ] && { VERSION=$vv; break; }
+  done < "$MODDIR/module.prop"
+fi
+
+# ------------------------------------------------------------
+# 基础工具
+# ------------------------------------------------------------
+log() {
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null
+  n=$(wc -l < "$LOG" 2>/dev/null)
+  if [ "${n:-0}" -gt 400 ]; then
+    tail -n 200 "$LOG" > "$LOG.t" 2>/dev/null && mv -f "$LOG.t" "$LOG" 2>/dev/null
+  fi
+}
+
+init_dirs() {
+  if [ -d "$DATA" ] && [ -d "$HOTDIR" ] && [ -f "$CFG" ] && [ -f "$BAK" ] && [ -f "$LAST" ]; then
+    return 0
+  fi
+  mkdir -p "$DATA" "$HOTDIR" 2>/dev/null
+  if [ ! -f "$CFG" ]; then
+    printf 'enabled=1\nprofile=game\nqdisc=auto\ninterval=20\nwifi_ll=0\ndns_opt=0\n' > "$CFG"
+  fi
+  [ -f "$BAK" ] || : > "$BAK"
+  [ -f "$LAST" ] || : > "$LAST"
+  chmod 700 "$DATA" "$HOTDIR" 2>/dev/null
+  chmod 600 "$CFG" "$BAK" 2>/dev/null
+}
+
+# 一次读入配置到 C_* 变量（零子进程）
+cfg_load() {
+  C_enabled=1; C_profile=game; C_qdisc=auto; C_interval=20; C_wifi_ll=0
+  C_probe1=223.5.5.5; C_probe2=1.1.1.1; C_dns_opt=0; C_dns_host=dns.alidns.com; C_game_host=223.5.5.5
+  C_speed_url="https://speed.cloudflare.com/__down?bytes=5000000"
+  C_upload_url="https://speed.cloudflare.com/__up"
+  if [ -f "$CFG" ]; then
+    while IFS='=' read -r ck cv; do
+      [ -n "$ck" ] || continue
+      case "$ck" in
+        enabled) [ -n "$cv" ] && C_enabled=$cv ;;
+        qdisc) [ -n "$cv" ] && C_qdisc=$cv ;;
+        interval) [ -n "$cv" ] && C_interval=$cv ;;
+        wifi_ll) [ -n "$cv" ] && C_wifi_ll=$cv ;;
+        probe1) [ -n "$cv" ] && C_probe1=$cv ;;
+        probe2) [ -n "$cv" ] && C_probe2=$cv ;;
+        speed_url) [ -n "$cv" ] && C_speed_url=$cv ;;
+        upload_url) [ -n "$cv" ] && C_upload_url=$cv ;;
+        game_host) [ -n "$cv" ] && C_game_host=$cv ;;
+        dns_opt) [ -n "$cv" ] && C_dns_opt=$cv ;;
+        dns_host) [ -n "$cv" ] && C_dns_host=$cv ;;
+      esac
+    done < "$CFG"
+  fi
+}
+
+# 零子进程写配置（保持其它行顺序）
+cfg_set() {
+  init_dirs
+  k=$1; v=$2
+  tmp="$CFG.t"
+  : > "$tmp"
+  done_rep=0
+  if [ -f "$CFG" ]; then
+    while IFS='=' read -r ck cv; do
+      [ -n "$ck" ] || continue
+      if [ "$ck" = "$k" ]; then
+        printf '%s=%s\n' "$k" "$v" >> "$tmp"
+        done_rep=1
+      else
+        printf '%s=%s\n' "$ck" "$cv" >> "$tmp"
+      fi
+    done < "$CFG"
+  fi
+  [ "$done_rep" = 1 ] || printf '%s=%s\n' "$k" "$v" >> "$tmp"
+  mv -f "$tmp" "$CFG"
+}
+
+file_sig() {
+  if [ -e "$1" ]; then
+    stat -c '%Y:%s' "$1" 2>/dev/null || echo 1
+  else
+    echo 0
+  fi
+}
+
+hotfix_sig() {
+  hs=""
+  for f in "$HOTDIR"/*.sh; do
+    [ -f "$f" ] || continue
+    hs="$hs${f##*/}:$(file_sig "$f");"
+  done
+  printf '%s' "$hs"
+}
+
+hotfix_count() {
+  hc=0
+  for f in "$HOTDIR"/*.sh; do
+    [ -f "$f" ] || continue
+    hc=$((hc+1))
+  done
+  printf '%s' "$hc"
+}
+
+jesc() {
+  case "$1" in
+    *\"*|*\\*) printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+state_check() {
+  ST_OK=0
+  if [ -f "$1" ]; then
+    while IFS='|' read -r sk sv; do
+      if [ "$sk" = "$2" ] && [ "$sv" = "$3" ]; then ST_OK=1; break; fi
+    done < "$1"
+  fi
+}
+
+state_put() {
+  stf=$1; stk=$2; stv=$3
+  st_tmp="$stf.t"
+  : > "$st_tmp"
+  st_found=0
+  if [ -f "$stf" ]; then
+    while IFS='|' read -r sk sv; do
+      [ -n "$sk" ] || continue
+      if [ "$sk" = "$stk" ]; then
+        printf '%s|%s\n' "$stk" "$stv" >> "$st_tmp"
+        st_found=1
+      else
+        printf '%s|%s\n' "$sk" "$sv" >> "$st_tmp"
+      fi
+    done < "$stf"
+  fi
+  [ "$st_found" = 1 ] || printf '%s|%s\n' "$stk" "$stv" >> "$st_tmp"
+  mv -f "$st_tmp" "$stf"
+}
+
+acquire_lock() {
+  if [ "${SSQ_LOCKED:-0}" = 1 ]; then
+    SSQ_LOCK_OWNER=0
+    return 0
+  fi
+  i=0
+  while ! mkdir "$LOCKDIR" 2>/dev/null; do
+    i=$((i+1))
+    if [ "$i" -gt 40 ]; then
+      rm -rf "$LOCKDIR" 2>/dev/null
+      mkdir "$LOCKDIR" 2>/dev/null && break
+    fi
+    sleep 0.2 2>/dev/null || sleep 1
+  done
+  echo $$ > "$LOCKDIR/pid" 2>/dev/null
+  SSQ_LOCKED=1
+  SSQ_LOCK_OWNER=1
+  export SSQ_LOCKED
+}
+
+release_lock() {
+  [ "${SSQ_LOCK_OWNER:-0}" = 1 ] || return 0
+  rm -rf "$LOCKDIR" 2>/dev/null
+  SSQ_LOCKED=0
+  SSQ_LOCK_OWNER=0
+  export SSQ_LOCKED
+}
+
+# ------------------------------------------------------------
+# 内核参数：备份 + 写入 + 回读校验（热路径零子进程）
+# ------------------------------------------------------------
+backup_key() {
+  bk_found=0
+  if [ -f "$BAK" ]; then
+    while IFS='|' read -r bk_k bk_v; do
+      if [ "$bk_k" = "$1" ]; then bk_found=1; break; fi
+    done < "$BAK"
+  fi
+  [ "$bk_found" = 1 ] || printf '%s|%s\n' "$1" "$2" >> "$BAK"
+}
+
+record() {
+  printf '%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" >> "$LAST"
+}
+
+sysctl_path() {
+  SP="/proc/sys/${1//./\/}"
+}
+
+set_sysctl() {
+  key=$1; want=$2
+  sysctl_path "$key"
+  path=$SP
+  if [ ! -e "$path" ]; then
+    record "$key" "$want" "" "unsupported"
+    return 2
+  fi
+  old=""
+  [ -r "$path" ] && old=$(<"$path")
+  backup_key "$key" "$old"
+  cmp_vals "$old" "$want"
+  if [ "$CMP_OK" = 1 ]; then
+    record "$key" "$want" "$old" "ok"
+    return 0
+  fi
+  if printf '%s\n' "$want" > "$path" 2>/dev/null; then
+    now=""
+    [ -r "$path" ] && now=$(<"$path")
+    cmp_vals "$now" "$want"
+    if [ "$CMP_OK" = 1 ]; then
+      record "$key" "$want" "$now" "ok"
+      return 0
+    fi
+    record "$key" "$want" "$now" "mismatch"
+    return 1
+  fi
+  record "$key" "$want" "$old" "denied"
+  return 1
+}
+
+cmp_vals() {
+  CMP_OK=0
+  [ "$1" = "$2" ] && { CMP_OK=1; return 0; }
+  cv_a=$1; cv_b=$2
+  set -- $cv_a; a1=$1; a2=${2:-}; a3=${3:-}
+  set -- $cv_b; b1=$1; b2=${2:-}; b3=${3:-}
+  if [ "$a1" = "$b1" ] && [ "$a2" = "$b2" ] && [ "$a3" = "$b3" ]; then CMP_OK=1; fi
+}
+
+# 只升不降（buffers / backlog / budget 类参数）
+set_sysctl_min() {
+  key=$1; want=$2
+  sysctl_path "$key"
+  path=$SP
+  if [ ! -e "$path" ]; then
+    record "$key" "$want" "" "unsupported"
+    return 2
+  fi
+  cur=""
+  [ -r "$path" ] && cur=$(<"$path")
+  case "$cur" in
+    ''|*[!0-9]*) set_sysctl "$key" "$want"; return $? ;;
+  esac
+  if [ "$cur" -ge "$want" ]; then
+    record "$key" "$want" "$cur" "ok"
+    return 0
+  fi
+  set_sysctl "$key" "$want"
+}
+
+set_setting() {
+  ns=$1; key=$2; want=$3
+  st_key="$ns.$key"
+  state_check "$SETSTATE" "$st_key" "$want"
+  if [ "$ST_OK" = 1 ]; then
+    record "settings.$ns.$key" "$want" "$want" "ok"
+    return 0
+  fi
+  old=$(settings get "$ns" "$key" 2>/dev/null)
+  case "$old" in
+    ""|null)
+      record "settings.$ns.$key" "$want" "" "unsupported"
+      return 2
+      ;;
+    cmd:*|*Failure*|*Exception*)
+      record "settings.$ns.$key" "$want" "" "denied"
+      return 1
+      ;;
+  esac
+  backup_key "settings:$ns:$key" "$old"
+  if [ "$old" = "$want" ]; then
+    state_put "$SETSTATE" "$st_key" "$want"
+    record "settings.$ns.$key" "$want" "$old" "ok"
+    return 0
+  fi
+  settings put "$ns" "$key" "$want" >/dev/null 2>&1
+  now=$(settings get "$ns" "$key" 2>/dev/null)
+  if [ "$now" = "$want" ]; then
+    state_put "$SETSTATE" "$st_key" "$want"
+    record "settings.$ns.$key" "$want" "$now" "ok"
+    return 0
+  fi
+  record "settings.$ns.$key" "$want" "$now" "mismatch"
+  return 1
+}
+
+# ------------------------------------------------------------
+# 拥塞控制
+# ------------------------------------------------------------
+pick_cc() {
+  CC_PICK=""
+  avail=""
+  [ -r /proc/sys/net/ipv4/tcp_available_congestion_control ] && avail=$(</proc/sys/net/ipv4/tcp_available_congestion_control)
+  case " $avail " in
+    *" bbr "*) CC_PICK=bbr; return 0 ;;
+    *" cubic "*) CC_PICK=cubic; return 0 ;;
+    *" reno "*) CC_PICK=reno; return 0 ;;
+  esac
+  CC_PICK=${avail%% *}
+}
+
+apply_cc() {
+  want=$1
+  [ -n "$want" ] || return 1
+  allowed=""
+  [ -r /proc/sys/net/ipv4/tcp_allowed_congestion_control ] && allowed=$(</proc/sys/net/ipv4/tcp_allowed_congestion_control)
+  case " $allowed " in
+    *" $want "*) ;;
+    *)
+      if [ -n "$allowed" ]; then
+        backup_key "net.ipv4.tcp_allowed_congestion_control" "$allowed"
+        printf '%s %s\n' "$allowed" "$want" > /proc/sys/net/ipv4/tcp_allowed_congestion_control 2>/dev/null
+      fi
+      ;;
+  esac
+  set_sysctl net.ipv4.tcp_congestion_control "$want"
+}
+
+# ------------------------------------------------------------
+# 内存自适应缓冲区
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+# 低延迟模式（唯一模式）
+# ------------------------------------------------------------
+apply_profile() {
+  # 通用：低延迟 + 弱网恢复 + 接收窗口
+  set_sysctl net.ipv4.tcp_slow_start_after_idle 0
+  set_sysctl net.ipv4.tcp_mtu_probing 1
+  set_sysctl net.ipv4.tcp_fastopen 3
+  set_sysctl net.ipv4.tcp_tw_reuse 1
+  set_sysctl net.ipv4.ip_dynaddr 1
+  set_sysctl net.ipv4.ip_local_port_range "1024 65535"
+  set_sysctl net.ipv4.tcp_sack 1
+  set_sysctl net.ipv4.tcp_timestamps 1
+  set_sysctl net.ipv4.tcp_window_scaling 1
+  set_sysctl net.ipv4.tcp_dsack 1
+  set_sysctl net.ipv4.tcp_moderate_rcvbuf 1
+  set_sysctl net.ipv4.tcp_adv_win_scale 2
+
+  set_sysctl net.ipv4.tcp_ecn 1
+  set_sysctl net.ipv4.tcp_no_metrics_save 1
+  set_sysctl net.ipv4.tcp_notsent_lowat 131072
+  set_sysctl net.ipv4.tcp_base_mss 1024
+  set_sysctl net.ipv4.tcp_fin_timeout 20
+  set_sysctl_min net.ipv4.tcp_max_syn_backlog 4096
+  set_sysctl_min net.core.netdev_max_backlog 2000
+  set_sysctl_min net.core.netdev_budget 600
+  set_sysctl_min net.core.netdev_budget_usecs 8000
+  set_sysctl_min net.core.somaxconn 4096
+  set_sysctl net.core.default_qdisc fq_codel
+}
+
+# 系统设置（仅在本机存在该键时写入）
+apply_settings() {
+  set_setting global mobile_data_always_on 1
+  set_setting global network_avoid_bad_wifi 0
+  set_setting global wifi_scan_throttle_enabled 0
+}
+
+find_curl() {
+  CURL_BIN=""
+  if command -v curl >/dev/null 2>&1; then
+    CURL_BIN=$(command -v curl)
+  elif [ -x /odm/bin/curl ]; then
+    CURL_BIN=/odm/bin/curl
+  elif [ -x /system/bin/curl ]; then
+    CURL_BIN=/system/bin/curl
+  fi
+}
+
+backup_restore_key() {
+  bv=""
+  if [ -f "$BAK" ]; then
+    while IFS='|' read -r bk_k bk_v; do
+      if [ "$bk_k" = "$1" ]; then bv=$bk_v; break; fi
+    done < "$BAK"
+  fi
+  [ -n "$bv" ] || return 0
+  rest=${1#settings:}
+  ns=${rest%%:*}
+  sk=${rest#*:}
+  if [ "$bv" = null ]; then
+    settings delete "$ns" "$sk" </dev/null >/dev/null 2>&1
+  else
+    settings put "$ns" "$sk" "$bv" </dev/null >/dev/null 2>&1
+  fi
+}
+
+dns_verify() {
+  if [ -n "${CURL_BIN:-}" ]; then
+    if "$CURL_BIN" -sS --max-time 6 -o /dev/null "https://www.qq.com" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  if command -v ping >/dev/null 2>&1; then
+    if ping -c 1 -W 3 www.qq.com >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# 智能 DNS：DoT hostname（默认 dns.alidns.com），写入后验证解析，失败自动回退
+apply_dns_opt() {
+  want=$1; host=${2:-dns.alidns.com}
+  if [ "$want" != 1 ]; then
+    if [ -f "$BAK" ] && grep -q '^settings:global:private_dns_mode|' "$BAK" 2>/dev/null; then
+      backup_restore_key "settings:global:private_dns_mode"
+      backup_restore_key "settings:global:private_dns_specifier"
+      state_put "$SETSTATE" "global.private_dns_mode" "off"
+      state_put "$SETSTATE" "global.private_dns_specifier" "off"
+    fi
+    return 0
+  fi
+  state_check "$SETSTATE" "global.private_dns_mode" "hostname"
+  dns_sc1=$ST_OK
+  state_check "$SETSTATE" "global.private_dns_specifier" "$host"
+  if [ "$dns_sc1" = 1 ] && [ "$ST_OK" = 1 ]; then
+    record "settings.global.private_dns_mode" "hostname" "hostname" "ok"
+    record "settings.global.private_dns_specifier" "$host" "$host" "ok"
+    return 0
+  fi
+  old_mode=$(settings get global private_dns_mode 2>/dev/null)
+  old_host=$(settings get global private_dns_specifier 2>/dev/null)
+  [ -n "$old_mode" ] || old_mode=null
+  [ -n "$old_host" ] || old_host=null
+  backup_key "settings:global:private_dns_mode" "$old_mode"
+  backup_key "settings:global:private_dns_specifier" "$old_host"
+  settings put global private_dns_mode hostname >/dev/null 2>&1
+  settings put global private_dns_specifier "$host" >/dev/null 2>&1
+  sleep 1
+  new_mode=$(settings get global private_dns_mode 2>/dev/null)
+  new_host=$(settings get global private_dns_specifier 2>/dev/null)
+  if [ "$new_mode" = hostname ] && [ "$new_host" = "$host" ] && dns_verify; then
+    state_put "$SETSTATE" "global.private_dns_mode" "hostname"
+    state_put "$SETSTATE" "global.private_dns_specifier" "$host"
+    record "settings.global.private_dns_mode" "hostname" "$new_mode" "ok"
+    record "settings.global.private_dns_specifier" "$host" "$new_host" "ok"
+  else
+    if [ "$old_mode" = null ]; then settings delete global private_dns_mode >/dev/null 2>&1; else settings put global private_dns_mode "$old_mode" >/dev/null 2>&1; fi
+    if [ "$old_host" = null ]; then settings delete global private_dns_specifier >/dev/null 2>&1; else settings put global private_dns_specifier "$old_host" >/dev/null 2>&1; fi
+    record "settings.global.private_dns_mode" "hostname" "fallback" "denied"
+    record "settings.global.private_dns_specifier" "$host" "fallback" "denied"
+  fi
+}
+
+proxy_iface() {
+  PIF=""
+  for d in /sys/class/net/*; do
+    n=${d##*/}
+    case "$n" in
+      tun*|utun*|wg*|tap*|clash*|mihomo*|sing*)
+        if iface_up "$n"; then PIF=$n; break; fi
+        ;;
+    esac
+  done
+}
+
+# Wi-Fi 低延迟
+wifi_ll_detect() {
+  WL_SUP=0
+  if command -v cmd >/dev/null 2>&1; then
+    if cmd wifi -h 2>&1 | grep -q 'force-low-latency-mode'; then
+      WL_SUP=1
+    fi
+  fi
+}
+
+wifi_ll_prepare() {
+  WL_SUP=""
+  if [ -f "$DEVCACHE" ]; then
+    while IFS='=' read -r dk dv; do
+      [ "$dk" = "wifill" ] && WL_SUP=$dv
+    done < "$DEVCACHE"
+  fi
+  if [ -z "$WL_SUP" ]; then
+    wifi_ll_detect
+  fi
+}
+
+apply_wifi_lowlatency() {
+  want=$1
+  if [ "${WL_SUP:-0}" != 1 ]; then
+    [ "$want" = 1 ] && record "wifi.lowlatency" "1" "" "unsupported"
+    return 0
+  fi
+  if [ "$want" = 1 ]; then
+    state_check "$WSTATE" "ll" "1"
+    if [ "$ST_OK" = 1 ]; then
+      record "wifi.lowlatency" "1" "enabled" "ok"
+      return 0
+    fi
+    backup_key "wifi.lowlatency" "disabled"
+    cmd wifi force-low-latency-mode enabled >/dev/null 2>&1
+    state_put "$WSTATE" "ll" "1"
+    record "wifi.lowlatency" "1" "enabled" "ok"
+  else
+    state_check "$WSTATE" "ll" "1"
+    if [ "$ST_OK" = 1 ]; then
+      cmd wifi force-low-latency-mode disabled >/dev/null 2>&1
+      state_put "$WSTATE" "ll" "0"
+    fi
+  fi
+}
+
+device_cache_write() {
+  need=0
+  if [ ! -f "$DEVCACHE" ]; then
+    need=1
+  else
+    cached=""
+    while IFS='=' read -r dk dv; do
+      [ "$dk" = "wifill" ] && cached=$dv
+    done < "$DEVCACHE"
+    [ "$cached" = "${WL_SUP:-0}" ] || need=1
+  fi
+  [ "$need" = 1 ] || return 0
+  dv_model=$(getprop ro.product.model 2>/dev/null)
+  dv_android=$(getprop ro.build.version.release 2>/dev/null)
+  dv_kernel=$(uname -r 2>/dev/null)
+  printf 'model=%s\nandroid=%s\nkernel=%s\nwifill=%s\n' "${dv_model:-}" "${dv_android:-}" "${dv_kernel:-}" "${WL_SUP:-0}" > "$DEVCACHE"
+}
+
+device_cache_load() {
+  D_model=""; D_android=""; D_kernel=""; D_wifi_ll=0
+  if [ -f "$DEVCACHE" ]; then
+    while IFS='=' read -r dk dv; do
+      case "$dk" in
+        model) D_model=$dv ;;
+        android) D_android=$dv ;;
+        kernel) D_kernel=$dv ;;
+        wifill) D_wifi_ll=$dv ;;
+      esac
+    done < "$DEVCACHE"
+  fi
+}
+
+# ------------------------------------------------------------
+# 队列调度（逐网卡，自动降级，已匹配则跳过）
+# ------------------------------------------------------------
+is_eligible_iface() {
+  case "$1" in
+    lo|dummy*|ifb*|sit*|tun*|tap*|gre*|gretap*|erspan*|ip6*|ip_vti*|veth*|rmnet_ctl*|radio*|p2p*|bond*) return 1 ;;
+  esac
+  case "$1" in
+    wlan*|swlan*|rmnet*|ccmni*|seth_lte*|sipa*|pdp*|ppp*|wwan*|eth*|enp*|ens*|eno*|gprs*|rndis*|usb*) return 0 ;;
+  esac
+  return 1
+}
+
+iface_up() {
+  [ -r "/sys/class/net/$1/flags" ] || return 1
+  f=$(<"/sys/class/net/$1/flags")
+  case "$f" in 0x*|0X*) ;; *) return 1 ;; esac
+  [ $((f & 1)) -eq 1 ] || return 1
+  c=""
+  [ -r "/sys/class/net/$1/carrier" ] && c=$(<"/sys/class/net/$1/carrier")
+  case "$c" in 0) return 1 ;; esac
+  return 0
+}
+
+# 设置全局 IFACES（零子进程）
+scan_ifaces() {
+  IFACES=""
+  for d in /sys/class/net/*; do
+    n=${d##*/}
+    is_eligible_iface "$n" || continue
+    iface_up "$n" || continue
+    IFACES="$IFACES $n"
+  done
+}
+
+# 设置全局 QK
+qdisc_of() {
+  QK=""
+  set -- $(tc qdisc show dev "$1" 2>/dev/null)
+  QK=${2:-}
+}
+
+qdisc_spec() {
+  case "$1" in
+    fq) QSPEC='fq limit 1024 flow_limit 100' ;;
+    cake) QSPEC='cake besteffort' ;;
+    fq_codel) QSPEC='fq_codel limit 1024 quantum 314' ;;
+    fq_pie) QSPEC='fq_pie limit 1024 quantum 314b' ;;
+    sfq) QSPEC='sfq divisor 1024 headdrop' ;;
+    codel) QSPEC='codel' ;;
+    pie) QSPEC='pie' ;;
+    hhf) QSPEC='hhf' ;;
+    sfb) QSPEC='sfb' ;;
+    pfifo_fast) QSPEC='pfifo_fast' ;;
+    *) QSPEC='' ;;
+  esac
+}
+
+qdisc_candidates() {
+  QCANDS='cake fq_codel fq fq_pie pfifo_fast'
+}
+
+apply_qdisc_iface() {
+  dev=$1; kind=$2
+  qdisc_spec "$kind"
+  [ -n "$QSPEC" ] || return 1
+  tc qdisc replace dev "$dev" root $QSPEC >/dev/null 2>&1 || return 1
+  qdisc_of "$dev"
+  [ "$QK" = "$kind" ]
+}
+
+qstate_lookup() {
+  QS_KIND=""
+  if [ -f "$QSTATE" ]; then
+    while IFS='|' read -r qd qk; do
+      if [ "$qd" = "$1" ]; then QS_KIND=$qk; break; fi
+    done < "$QSTATE"
+  fi
+}
+
+apply_qdisc_all() {
+  p=$1
+  pref=$C_qdisc
+  case "$pref" in auto|fq|cake|fq_codel|fq_pie|sfq|codel|pie|hhf|sfb|pfifo_fast) ;; *) pref=auto ;; esac
+  scan_ifaces
+  QNEW="$QSTATE.new"
+  : > "$QNEW"
+  if [ -z "$IFACES" ]; then
+    mv -f "$QNEW" "$QSTATE"
+    log "qdisc: no active interface"
+    return 0
+  fi
+  qdisc_candidates "$p"
+  set -- $QCANDS; first=$1
+  if [ "$pref" != auto ]; then wantfirst=$pref; else wantfirst=$first; fi
+  for dev in $IFACES; do
+    qstate_lookup "$dev"
+    kind=""
+    if [ "$QS_KIND" = "$wantfirst" ]; then
+      kind=$wantfirst
+    else
+      qdisc_of "$dev"; prior=$QK
+      backup_key "qdisc:$dev" "$prior"
+      if [ "$pref" != auto ]; then
+        if [ "$prior" = "$pref" ]; then
+          kind=$pref
+        elif apply_qdisc_iface "$dev" "$pref"; then
+          kind=$pref
+        fi
+      fi
+      if [ -z "$kind" ]; then
+        for cand in $QCANDS; do
+          if [ "$cand" = "$prior" ]; then
+            kind=$cand
+            break
+          fi
+          if apply_qdisc_iface "$dev" "$cand"; then
+            kind=$cand
+            break
+          fi
+        done
+      fi
+    fi
+    if [ -n "$kind" ]; then
+      printf '%s|%s\n' "$dev" "$kind" >> "$QNEW"
+      record "qdisc:$dev" "$kind" "$kind" "ok"
+    else
+      record "qdisc:$dev" "auto" "none" "denied"
+    fi
+  done
+  mv -f "$QNEW" "$QSTATE"
+}
+
+# ------------------------------------------------------------
+# 还原系统原值
+# ------------------------------------------------------------
+do_revert() {
+  [ -f "$BAK" ] || return 0
+  while IFS='|' read -r key old; do
+    [ -n "$key" ] || continue
+    case "$key" in
+      wifi.lowlatency)
+        cmd wifi force-low-latency-mode disabled </dev/null >/dev/null 2>&1
+        ;;
+      settings:*)
+        rest=${key#settings:}
+        ns=${rest%%:*}
+        sk=${rest#*:}
+        if [ "$old" = null ]; then
+          settings delete "$ns" "$sk" </dev/null >/dev/null 2>&1
+        else
+          settings put "$ns" "$sk" "$old" </dev/null >/dev/null 2>&1
+        fi
+        ;;
+      qdisc:*)
+        dev=${key#qdisc:}
+        if [ -n "$dev" ]; then
+          tc qdisc del dev "$dev" root >/dev/null 2>&1
+          case "$old" in
+            fq|fq_codel|cake|fq_pie|sfq|codel|pie|pfifo_fast)
+              qdisc_spec "$old"
+              [ -n "$QSPEC" ] && tc qdisc replace dev "$dev" root $QSPEC >/dev/null 2>&1
+              ;;
+          esac
+        fi
+        ;;
+      *)
+        sysctl_path "$key"
+        if [ -e "$SP" ] && [ -n "$old" ]; then
+          printf '%s\n' "$old" > "$SP" 2>/dev/null
+        fi
+        ;;
+    esac
+  done < "$BAK"
+  : > "$SETSTATE" 2>/dev/null
+  : > "$WSTATE" 2>/dev/null
+  log "revert done"
+}
+
+# ------------------------------------------------------------
+# 热修脚本
+# ------------------------------------------------------------
+run_hotfixes() {
+  [ -d "$HOTDIR" ] || return 0
+  export SSQ_NET=1
+  export SSQ_BIN="$SELF"
+  export SSQ_PROFILE="$1"
+  PATH="$MODDIR/bin:$PATH"
+  export PATH
+  for f in "$HOTDIR"/*.sh; do
+    [ -f "$f" ] || continue
+    log "hotfix run ${f##*/}"
+    if ! sh "$f" >> "$LOG" 2>&1; then
+      log "hotfix failed ${f##*/}"
+    fi
+  done
+}
+
+# ------------------------------------------------------------
+# 应用 / 守护
+# ------------------------------------------------------------
+run_apply() {
+  init_dirs
+  acquire_lock
+  : > "$LAST"
+  cfg_load
+  enabled=$C_enabled
+  profile=game
+
+  if [ "$enabled" != 1 ]; then
+    do_revert
+    : > "$LAST"
+    : > "$QSTATE"
+    printf '%s|%s\n' "$(file_sig "$CFG")" "$(hotfix_sig)" > "$APPLIED_SIG"
+    release_lock
+    return 0
+  fi
+
+  pick_cc "$profile"; cc=$CC_PICK
+  apply_cc "$cc"
+  apply_profile
+  apply_settings "$profile"
+  find_curl
+  apply_dns_opt "$C_dns_opt" "$C_dns_host"
+  wifi_ll_prepare
+  apply_wifi_lowlatency "$C_wifi_ll"
+  device_cache_write
+  apply_qdisc_all
+  run_hotfixes "$profile"
+
+  date '+%m-%d %H:%M' > "$STAMP" 2>/dev/null
+  printf '%s|%s\n' "$(file_sig "$CFG")" "$(hotfix_sig)" > "$APPLIED_SIG"
+
+  okc=0; total=0
+  while IFS='|' read -r fk fw fv fs; do
+    [ -n "$fk" ] || continue
+    total=$((total+1))
+    [ "$fs" = ok ] && okc=$((okc+1))
+  done < "$LAST"
+  log "apply profile=$profile ok=$okc/$total hotfix=$(hotfix_count)"
+  release_lock
+}
+
+daemon_running() {
+  dp=""
+  [ -f "$PIDFILE" ] && dp=$(<"$PIDFILE")
+  case "${dp:-}" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$dp" 2>/dev/null
+}
+
+drift_detected() {
+  cfg_load
+  [ "$C_enabled" = 1 ] || return 1
+  pick_cc "$C_profile"
+  cur=""
+  [ -r /proc/sys/net/ipv4/tcp_congestion_control ] && cur=$(</proc/sys/net/ipv4/tcp_congestion_control)
+  [ "$CC_PICK" = "$cur" ] || return 0
+  [ -f "$QSTATE" ] || return 0
+  active_if
+  [ -n "$ACT_IF" ] || return 1
+  qstate_lookup "$ACT_IF"
+  [ -n "$QS_KIND" ] || return 1
+  qdisc_of "$ACT_IF"
+  [ "$QK" = "$QS_KIND" ] || return 0
+  return 1
+}
+
+cmd_watch() {
+  init_dirs
+  echo $$ > "$PIDFILE"
+  trap 'rm -f "$PIDFILE" 2>/dev/null; exit 0' TERM INT HUP
+  active_if
+  last_if=$ACT_IF
+  tick=0
+  while :; do
+    cfg_load
+    if [ "$C_enabled" = 1 ]; then
+      cfg_sig="$(file_sig "$CFG")|$(hotfix_sig)"
+      cur_sig=$(cat "$APPLIED_SIG" 2>/dev/null)
+      active_if
+      if_sig=$ACT_IF
+      if [ "$cfg_sig" != "$cur_sig" ] || [ "$if_sig" != "$last_if" ]; then
+        run_apply >/dev/null 2>&1
+        last_if=$if_sig
+        tick=0
+      else
+        tick=$((tick+1))
+        if [ "$tick" -ge 6 ]; then
+          tick=0
+          if drift_detected; then
+            run_apply >/dev/null 2>&1
+          fi
+        fi
+      fi
+    fi
+    iv=${C_interval:-20}
+    case "${iv:-}" in ''|*[!0-9]*) iv=20 ;; esac
+    [ "$iv" -lt 5 ] && iv=5
+    sleep "$iv"
+  done
+}
+
+cmd_start() {
+  init_dirs
+  cfg_load
+  if [ "$C_enabled" = 1 ]; then
+    run_apply >/dev/null 2>&1
+  fi
+  if daemon_running; then
+    return 0
+  fi
+  if command -v setsid >/dev/null 2>&1; then
+    ( setsid sh "$SELF" watch </dev/null >/dev/null 2>&1 & )
+  else
+    ( sh "$SELF" watch </dev/null >/dev/null 2>&1 & )
+  fi
+  log "daemon launched"
+}
+
+cmd_stop() {
+  if daemon_running; then
+    dp=$(cat "$PIDFILE" 2>/dev/null)
+    kill "$dp" 2>/dev/null
+    sleep 0.3 2>/dev/null
+    kill -9 "$dp" 2>/dev/null
+  fi
+  rm -f "$PIDFILE" 2>/dev/null
+}
+
+# ------------------------------------------------------------
+# 命令实现
+# ------------------------------------------------------------
+cmd_apply() {
+  init_dirs
+  cfg_set profile game
+  run_apply
+  printf 'profile=game\n'
+}
+
+cmd_enable() {
+  init_dirs
+  cfg_set enabled 1
+  cfg_set profile game
+  run_apply
+  ( sh "$SELF" sample after >/dev/null 2>&1 & )
+  echo enabled
+}
+
+cmd_disable() {
+  init_dirs
+  cfg_set enabled 0
+  run_apply
+  ( sh "$SELF" sample before >/dev/null 2>&1 & )
+  echo disabled
+}
+
+cmd_set() {
+  [ $# -ge 2 ] || { echo "用法: ssq set <sysctl键> <值>" >&2; exit 2; }
+  init_dirs
+  acquire_lock
+  set_sysctl "$1" "$2"
+  rc=$?
+  release_lock
+  if [ "$rc" -eq 0 ]; then
+    echo "set $1 = $2"
+  elif [ "$rc" -eq 2 ]; then
+    echo "本机内核不支持: $1" >&2
+    exit 2
+  else
+    echo "写入未通过校验: $1 = $2" >&2
+    exit 1
+  fi
+}
+
+cmd_hotfix_write() {
+  name=${1:-}; b64=${2:-}
+  [ -n "$name" ] && [ -n "$b64" ] || { echo "用法: hotfix-write <名称> <base64>" >&2; exit 2; }
+  case "$name" in *.sh) ;; *) name="$name.sh" ;; esac
+  case "$name" in *[!A-Za-z0-9._-]*) echo "非法名称" >&2; exit 2 ;; esac
+  init_dirs
+  tmp="$HOTDIR/.write.tmp"
+  if printf '%s' "$b64" | base64 -d > "$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$HOTDIR/$name"
+  else
+    rm -f "$tmp"
+    echo "热修内容解码失败" >&2
+    exit 1
+  fi
+  chmod 600 "$HOTDIR/$name"
+  run_apply
+  echo "hotfix saved: $name"
+}
+
+cmd_hotfix_remove() {
+  name=${1:-}
+  case "$name" in ''|*[!A-Za-z0-9._-]*) echo "非法名称" >&2; exit 2 ;; esac
+  init_dirs
+  rm -f "$HOTDIR/$name"
+  run_apply
+  echo "hotfix removed: $name"
+}
+
+cmd_hotfix_clear() {
+  init_dirs
+  rm -f "$HOTDIR"/*.sh 2>/dev/null
+  run_apply
+  echo "hotfix cleared"
+}
+
+active_if() {
+  ACT_IF=""
+  set -- $(ip route get 1.1.1.1 2>/dev/null)
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "dev" ]; then
+      ACT_IF=${2:-}
+      break
+    fi
+    shift
+  done
+  if [ -z "$ACT_IF" ]; then
+    scan_ifaces
+    set -- $IFACES
+    ACT_IF=${1:-}
+  fi
+}
+
+net_type() {
+  case "$1" in
+    wlan*|swlan*) NT='Wi-Fi' ;;
+    rmnet*|ccmni*|pdp*|seth*|gprs*|wwan*|sipa*|ppp*) NT='移动网络' ;;
+    eth*|enp*|ens*|eno*) NT='以太网' ;;
+    rndis*|usb*) NT='USB 网络' ;;
+    '') NT='未连接' ;;
+    *) NT='网络' ;;
+  esac
+}
+
+manager_name() {
+  if [ -d /data/adb/ksu ] || command -v ksud >/dev/null 2>&1; then
+    MGR='KernelSU'
+  elif [ -d /data/adb/magisk ]; then
+    MGR='Magisk'
+  elif [ -d /data/adb/ap ]; then
+    MGR='APatch'
+  else
+    MGR='Root'
+  fi
+}
+
+cmd_status() {
+  [ -d "$DATA" ] || init_dirs
+  cfg_load
+  enabled=$C_enabled
+  [ "$enabled" = 1 ] || enabled=0
+  profile=game
+  pname='低延迟'
+
+  cc_now=""
+  [ -r /proc/sys/net/ipv4/tcp_congestion_control ] && cc_now=$(</proc/sys/net/ipv4/tcp_congestion_control)
+  cc_avail=""
+  [ -r /proc/sys/net/ipv4/tcp_available_congestion_control ] && cc_avail=$(</proc/sys/net/ipv4/tcp_available_congestion_control)
+  pick_cc "$profile"; cc_want=$CC_PICK
+
+  active_if; act=$ACT_IF
+  net_type "$act"; act_type=$NT
+  qnow=""
+  if [ -n "$act" ]; then
+    qstate_lookup "$act"; qnow=$QS_KIND
+    if [ -z "$qnow" ]; then qdisc_of "$act"; qnow=$QK; fi
+  fi
+
+  total=0; okc=0; warnc=0; unsup=0; errs=""
+  if [ -f "$LAST" ]; then
+    while IFS='|' read -r fk fw fv fs; do
+      [ -n "$fk" ] || continue
+      total=$((total+1))
+      case "$fs" in
+        ok) okc=$((okc+1)) ;;
+        unsupported) unsup=$((unsup+1)) ;;
+        *)
+          warnc=$((warnc+1))
+          [ -n "$errs" ] && errs="$errs,"
+          errs="$errs\"$fk ($fs)\""
+          ;;
+      esac
+    done < "$LAST"
+  fi
+
+  if daemon_running; then
+    dr=1; dpid=""
+    [ -f "$PIDFILE" ] && dpid=$(<"$PIDFILE")
+  else
+    dr=0; dpid=0
+  fi
+  case "${dpid:-}" in ''|*[!0-9]*) dpid=0 ;; esac
+
+  G_b=""; G_b_at=""; G_a=""; G_a_at=""
+  if [ -f "$GAMESTATE" ]; then
+    while IFS='|' read -r gk gv; do
+      case "$gk" in
+        before.lat) G_b=$gv ;;
+        before.at) G_b_at=$gv ;;
+        after.lat) G_a=$gv ;;
+        after.at) G_a_at=$gv ;;
+      esac
+    done < "$GAMESTATE"
+  fi
+
+  updated=""
+  [ -r "$STAMP" ] && updated=$(<"$STAMP")
+  device_cache_load
+  manager_name
+  llen=$C_wifi_ll
+  [ "$llen" = 1 ] || llen=0
+  dnsen=$C_dns_opt
+  [ "$dnsen" = 1 ] || dnsen=0
+  proxy_iface
+
+  printf '{\n'
+  printf ' "ok":true,\n'
+  printf ' "enabled":%s,\n' "$enabled"
+  printf ' "profile":"%s",\n' "$profile"
+  printf ' "profileName":"%s",\n' "$pname"
+  printf ' "version":"%s",\n' "$VERSION"
+  printf ' "device":"%s",\n' "$D_model"
+  printf ' "android":"%s",\n' "$D_android"
+  printf ' "kernel":"%s",\n' "$D_kernel"
+  printf ' "manager":"%s",\n' "$MGR"
+  printf ' "congestion":{"current":"%s","target":"%s","available":"%s"},\n' "$cc_now" "$cc_want" "$cc_avail"
+  printf ' "network":{"iface":"%s","type":"%s","qdisc":"%s"},\n' "$act" "$act_type" "$qnow"
+  printf ' "summary":{"total":%s,"ok":%s,"warn":%s,"unsupported":%s},\n' "$total" "$okc" "$warnc" "$unsup"
+  printf ' "errors":[%s],\n' "$errs"
+  printf ' "game":{"before":"%s","beforeAt":"%s","after":"%s","afterAt":"%s"},\n' "$G_b" "$G_b_at" "$G_a" "$G_a_at"
+  printf ' "lowlatency":{"supported":%s,"enabled":%s},\n' "${D_wifi_ll:-0}" "$llen"
+  printf ' "dns":{"enabled":%s,"host":"%s"},\n' "$dnsen" "$C_dns_host"
+  printf ' "proxy":{"active":%s,"iface":"%s"},\n' "$([ -n "$PIF" ] && echo 1 || echo 0)" "$PIF"
+  printf ' "daemon":{"running":%s,"pid":%s},\n' "$dr" "$dpid"
+  printf ' "updated":"%s"\n' "$updated"
+  printf '}\n'
+}
+
+cmd_config() {
+  k=${1:-}; v=${2:-}
+  case "$k" in
+    wifi_ll)
+      case "$v" in 0|1) cfg_set wifi_ll "$v" ;; *) echo "wifi_ll 仅支持 0/1" >&2; exit 2 ;; esac
+      ;;
+    dns_opt)
+      case "$v" in 0|1) cfg_set dns_opt "$v" ;; *) echo "dns_opt 仅支持 0/1" >&2; exit 2 ;; esac
+      ;;
+    qdisc)
+      case "$v" in auto|fq|cake|fq_codel|fq_pie|sfq|codel|pie|hhf|sfb|pfifo_fast) cfg_set qdisc "$v" ;; *) echo "未知队列: $v" >&2; exit 2 ;; esac
+      ;;
+    interval)
+      case "$v" in ''|*[!0-9]*) echo "非法间隔" >&2; exit 2 ;; esac
+      [ "$v" -lt 5 ] && v=5
+      cfg_set interval "$v"
+      ;;
+    *) echo "未知配置项: $k" >&2; exit 2 ;;
+  esac
+  run_apply
+  echo "$k=$v"
+}
+
+cmd_reset() {
+  init_dirs
+  acquire_lock
+  do_revert
+  printf 'enabled=1\nprofile=game\nqdisc=auto\ninterval=20\nwifi_ll=0\ndns_opt=0\n' > "$CFG"
+  : > "$BAK"
+  : > "$LAST"
+  : > "$QSTATE"
+  release_lock
+  run_apply
+  echo reset
+}
+
+cmd_logs() {
+  n=${1:-30}
+  case "${n:-}" in ''|*[!0-9]*) n=30 ;; esac
+  [ "$n" -gt 120 ] && n=120
+  if [ -f "$LOG" ]; then
+    tail -n "$n" "$LOG" 2>/dev/null
+  fi
+}
+
+ping_stats() {
+  host=$1; cnt=${2:-4}
+  out=$(ping -c "$cnt" -W 2 "$host" 2>/dev/null)
+  loss=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9][0-9]*\)% packet loss.*/\1/p' | head -n 1)
+  [ -n "$loss" ] || loss=100
+  rt=$(printf '%s\n' "$out" | grep -E 'min/avg/max' | tail -n 1)
+  avg=""; mdev=""
+  if [ -n "$rt" ]; then
+    vals=${rt#*=}
+    vals=$(printf '%s' "$vals" | sed 's/ms.*//; s/^ *//')
+    avg=$(printf '%s' "$vals" | awk -F/ '{print $2}')
+    mdev=$(printf '%s' "$vals" | awk -F/ '{print $4}')
+  fi
+  if [ -z "$avg" ]; then
+    printf '%s|%s|%s' "-1" "0" "$loss"
+    return
+  fi
+  case "$mdev" in
+    ''|*[!0-9.]*)
+      mdev=$(printf '%s\n' "$out" | awk '/time=[0-9.]+/ { s=$0; sub(/.*time=/,"",s); sub(/[ ]*ms.*/,"",s); t=s+0; if (n>0) { d=t-p; if (d<0) d=-d; sum+=d; c++ } p=t; n++ } END { if (c>0) printf "%.1f", sum/c; else printf "0" }')
+      ;;
+  esac
+  [ -n "$mdev" ] || mdev=0
+  printf '%s|%s|%s' "$avg" "$mdev" "$loss"
+}
+
+cmd_probe() {
+  init_dirs
+  cfg_load
+  if ! command -v ping >/dev/null 2>&1; then
+    printf '{"ok":false,"error":"未找到 ping"}\n'
+    return 1
+  fi
+  gw=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')
+  t1=$C_probe1
+  t2=$C_probe2
+  ga=-1; gj=0; gl=100
+  if [ -n "$gw" ]; then
+    r=$(ping_stats "$gw" 4)
+    ga=${r%%\|*}; rest=${r#*\|}; gj=${rest%%\|*}; gl=${rest#*\|}
+  fi
+  r=$(ping_stats "$t1" 4)
+  a1=${r%%\|*}; rest=${r#*\|}; j1=${rest%%\|*}; l1=${rest#*\|}
+  r=$(ping_stats "$t2" 4)
+  a2=${r%%\|*}; rest=${r#*\|}; j2=${rest%%\|*}; l2=${rest#*\|}
+  printf '{"ok":true,"gateway":"%s","gatewayAvg":%s,"gatewayJitter":%s,"gatewayLoss":%s,"targets":[{"host":"%s","avg":%s,"jitter":%s,"loss":%s},{"host":"%s","avg":%s,"jitter":%s,"loss":%s}]}\n' \
+    "$(jesc "$gw")" "$ga" "$gj" "$gl" \
+    "$(jesc "$t1")" "$a1" "$j1" "$l1" \
+    "$(jesc "$t2")" "$a2" "$j2" "$l2"
+}
+
+cmd_speed() {
+  init_dirs
+  cfg_load
+  url=$C_speed_url
+  curl_bin=""
+  if command -v curl >/dev/null 2>&1; then
+    curl_bin=$(command -v curl)
+  elif [ -x /odm/bin/curl ]; then
+    curl_bin=/odm/bin/curl
+  elif [ -x /system/bin/curl ]; then
+    curl_bin=/system/bin/curl
+  fi
+  if [ -z "$curl_bin" ]; then
+    printf '{"ok":false,"error":"未找到 curl"}\n'
+    return 1
+  fi
+  raw=$("$curl_bin" -sS -L --max-time 12 -o /dev/null -w '%{speed_download}' "$url" 2>/dev/null)
+  case "$raw" in
+    ''|*[!0-9.]*)
+      printf '{"ok":false,"error":"测速失败"}\n'
+      return 1
+      ;;
+  esac
+  mbps=$(printf '%s' "$raw" | awk '{printf "%.2f", $1*8/1000000}')
+  printf '{"ok":true,"mbps":%s,"url":"%s"}\n' "$mbps" "$(jesc "$url")"
+}
+
+cmd_rate() {
+  init_dirs
+  active_if; act=$ACT_IF
+  if [ -z "$act" ] || [ ! -r "/sys/class/net/$act/statistics/rx_bytes" ]; then
+    printf '{"ok":false,"error":"无可用网卡"}\n'
+    return 1
+  fi
+  r1=$(<"/sys/class/net/$act/statistics/rx_bytes")
+  t1=$(<"/sys/class/net/$act/statistics/tx_bytes")
+  sleep 1
+  r2=$(<"/sys/class/net/$act/statistics/rx_bytes")
+  t2=$(<"/sys/class/net/$act/statistics/tx_bytes")
+  case "${r1:-}" in ''|*[!0-9]*) r1=0 ;; esac
+  case "${t1:-}" in ''|*[!0-9]*) t1=0 ;; esac
+  case "${r2:-}" in ''|*[!0-9]*) r2=0 ;; esac
+  case "${t2:-}" in ''|*[!0-9]*) t2=0 ;; esac
+  dr=$(( (r2 - r1) / 1024 ))
+  dt=$(( (t2 - t1) / 1024 ))
+  [ "$dr" -lt 0 ] && dr=0
+  [ "$dt" -lt 0 ] && dt=0
+  printf '{"ok":true,"iface":"%s","rx_kbps":%s,"tx_kbps":%s}\n' "$act" "$dr" "$dt"
+}
+
+cmd_sample() {
+  which=${1:-after}
+  case "$which" in before|after) ;; *) exit 2 ;; esac
+  init_dirs
+  cfg_load
+  host=$C_game_host
+  [ -n "$host" ] || host=223.5.5.5
+  if command -v ping >/dev/null 2>&1; then
+    r=$(ping_stats "$host" 4)
+    avg=${r%%\|*}; rest=${r#*\|}; jit=${rest%%\|*}; loss=${rest#*\|}
+  else
+    avg=-1; jit=0; loss=100
+  fi
+  state_put "$GAMESTATE" "$which.lat" "$avg $jit $loss"
+  state_put "$GAMESTATE" "$which.at" "$(date '+%m-%d %H:%M:%S')"
+}
+
+cmd_samplebg() {
+  which=${1:-after}
+  case "$which" in before|after) ;; *) exit 2 ;; esac
+  init_dirs
+  ( sh "$SELF" sample "$which" >/dev/null 2>&1 & )
+  echo started
+}
+
+cmd_patch() {
+  url=${1:-}; sha=${2:-}
+  [ -n "$url" ] || { echo "用法: ssq-net patch <url|本地文件> [sha256]" >&2; exit 2; }
+  init_dirs
+  tmp="$DATA/.patch.dl"
+  if [ -f "$url" ]; then
+    cp -f "$url" "$tmp" 2>/dev/null || { echo "读取补丁失败" >&2; exit 1; }
+  else
+    find_curl
+    [ -n "$CURL_BIN" ] || { echo "未找到 curl" >&2; exit 1; }
+    "$CURL_BIN" -fsSL --max-time 30 -o "$tmp" "$url" 2>/dev/null || { rm -f "$tmp"; echo "下载失败" >&2; exit 1; }
+  fi
+  if [ -n "$sha" ]; then
+    got=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
+    if [ "$got" != "$sha" ]; then
+      rm -f "$tmp"
+      echo "sha256 校验失败" >&2
+      exit 1
+    fi
+  fi
+  mv -f "$tmp" "$HOTDIR/update.sh"
+  chmod 600 "$HOTDIR/update.sh"
+  run_apply
+  echo "patch installed"
+}
+
+cmd_action() {
+  init_dirs
+  cfg_load
+  if [ "$C_enabled" = 1 ]; then
+    if daemon_running; then
+      run_apply >/dev/null 2>&1
+    else
+      cmd_start >/dev/null 2>&1
+    fi
+  fi
+  cfg_load
+  profile=$C_profile
+  pn='低延迟'
+  if [ "$C_enabled" = 1 ]; then en_txt=已开启; else en_txt=已关闭; fi
+  cc_now=""
+  [ -r /proc/sys/net/ipv4/tcp_congestion_control ] && cc_now=$(</proc/sys/net/ipv4/tcp_congestion_control)
+  echo "SSQ网络优化 $VERSION"
+  echo "作者: 声声柒"
+  echo "模式: $pn"
+  echo "状态: $en_txt"
+  echo "拥塞控制: $cc_now"
+  active_if; act=$ACT_IF
+  if [ -n "$act" ]; then
+    net_type "$act"
+    qdisc_of "$act"
+    echo "当前网络: $NT · $act"
+    echo "队列调度: $QK"
+  else
+    echo "当前网络: 未连接"
+  fi
+  at=0; ao=0
+  if [ -f "$LAST" ]; then
+    while IFS='|' read -r fk fw fv fs; do
+      [ -n "$fk" ] || continue
+      at=$((at+1))
+      [ "$fs" = ok ] && ao=$((ao+1))
+    done < "$LAST"
+  fi
+  echo "已生效: $ao/$at 项"
+  echo "热修脚本: $(hotfix_count) 个"
+  echo "WebUI: 在 KernelSU 模块页打开"
+}
+
+case "${1:-}" in
+  apply) shift; cmd_apply "$@" ;;
+  config) shift; cmd_config "$@" ;;
+  reset) cmd_reset ;;
+  logs) shift; cmd_logs "$@" ;;
+  probe) cmd_probe ;;
+  speed) cmd_speed ;;
+  sample) shift; cmd_sample "$@" ;;
+  samplebg) shift; cmd_samplebg "$@" ;;
+  patch) shift; cmd_patch "$@" ;;
+  rate) cmd_rate ;;
+  enable) cmd_enable ;;
+  disable) cmd_disable ;;
+  revert)
+    init_dirs
+    acquire_lock
+    do_revert
+    : > "$LAST"
+    : > "$QSTATE"
+    : > "$APPLIED_SIG"
+    release_lock
+    echo reverted
+    ;;
+  set) shift; cmd_set "$@" ;;
+  status) cmd_status ;;
+  hotfix) cmd_apply ;;
+  hotfix-write) shift; cmd_hotfix_write "$@" ;;
+  hotfix-remove) shift; cmd_hotfix_remove "$@" ;;
+  hotfix-clear) cmd_hotfix_clear ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) cmd_stop; cmd_start ;;
+  watch) cmd_watch ;;
+  action) cmd_action ;;
+  version) echo "$VERSION" ;;
+  *)
+    echo "SSQ网络优化 $VERSION"
+    echo "用法: ssq-net {apply|enable|disable|revert|status|sample|samplebg|patch|set <key> <value>|start|stop|restart|action}"
+    ;;
+esac
