@@ -1,0 +1,7 @@
+id=ssq_net
+name=SSQ游戏加速
+version=v1.2.4
+versionCode=124
+author=声声柒
+description=SSQ游戏加速 · 低延迟模式 · 游戏延迟对比 · 极简 WebUI
+webuiIcon=webroot/icon.svg
