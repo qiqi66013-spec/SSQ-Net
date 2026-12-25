@@ -253,3 +253,13 @@ main{padding:0 14px}
 
 .slim{padding:12px 14px}
 .slim b{font-size:15px}
+
+body{padding-bottom:calc(80px + env(safe-area-inset-bottom,0px))}
+.quickbar{
+  position:fixed;left:0;right:0;bottom:0;z-index:10;
+  display:flex;gap:9px;
+  padding:10px 14px calc(10px + env(safe-area-inset-bottom,0px));
+  background:var(--bg);
+  border-top:1px solid var(--line);
+}
+.quickbar .btn{flex:1;min-height:44px}
